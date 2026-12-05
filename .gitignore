@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+outputs/*.mp4
+outputs/*.mp3
+tmp/
+*.log
+.DS_Store
