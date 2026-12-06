@@ -2,19 +2,19 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from collections import OrderedDict
 
 from app.cache import cache_key, cached_output_path, cached_temp_path, is_cached, validate_cached
 from app.config import settings
-from app.tts import tts_with_duration
 from app.engines import get_engine
 
 JOBS: OrderedDict[str, dict] = OrderedDict()
 RENDER_SEMAPHORE = asyncio.Semaphore(settings.MAX_CONCURRENT_RENDERS)
 
-_STAGE_ORDER = ["queued", "routing", "synthesizing_audio", "rendering_video", "done", "failed"]
+_STAGE_ORDER = ["queued", "routing", "rendering_video", "done", "failed"]
 
 
 def _evict_if_needed() -> None:
@@ -60,11 +60,11 @@ def get_job(job_id: str) -> dict | None:
 
 
 async def render_job(job_id: str, engine: str, scene: str, params: dict,
-                     steps: list[str], narration: str | None) -> None:
+                     steps: list[str], narration: str | None = None) -> None:
     adapter = get_engine(engine)
     start = time.time()
     canonical = adapter.canonical_cache_payload(params)
-    ckey = cache_key(engine, scene, params, narration)
+    ckey = cache_key(engine, scene, params)
     out_path = cached_output_path(ckey)
     temp_path = cached_temp_path(ckey)
 
@@ -78,18 +78,6 @@ async def render_job(job_id: str, engine: str, scene: str, params: dict,
                  cached=True, render_time_sec=time.time() - start, elapsed_sec=time.time() - start)
         return
 
-    # --- 3d_contyer: synthesize audio BEFORE the render semaphore ---
-    audio_path: str | None = None
-    duration_sec = 7.0
-    if engine == "3d_contyer" and narration:
-        _set_stage(job_id, "synthesizing_audio")
-        try:
-            audio_path, duration_sec = await tts_with_duration(
-                narration, tempfile.mkdtemp(prefix="tts_"), settings.TTS_VOICE
-            )
-        except Exception:
-            audio_path = None
-
     # --- rendering_video stage (guarded by semaphore) ---
     async with RENDER_SEMAPHORE:
         _set_stage(job_id, "rendering_video")
@@ -101,8 +89,6 @@ async def render_job(job_id: str, engine: str, scene: str, params: dict,
                 params=params,
                 work_dir=work_dir,
                 narration=narration,
-                voice=settings.TTS_VOICE,
-                audio_path=audio_path,
             )
 
             # Atomic cache write: render to .tmp, verify, then os.replace.
@@ -112,7 +98,6 @@ async def render_job(job_id: str, engine: str, scene: str, params: dict,
             shutil.copyfile(rendered, temp_path)
 
             # Verify the temp file is a valid MP4 before caching.
-            import subprocess
             verify = subprocess.run(
                 ["ffprobe", "-v", "error", "-select_streams", "v:0",
                  "-show_entries", "stream=codec_type", "-of",
@@ -133,12 +118,3 @@ async def render_job(job_id: str, engine: str, scene: str, params: dict,
             raise
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
-            # Clean up pre-computed TTS audio if we made it outside the adapter.
-            if audio_path and os.path.exists(audio_path):
-                try:
-                    os.remove(audio_path)
-                except OSError:
-                    pass
-                tts_dir = os.path.dirname(audio_path)
-                if tts_dir and tts_dir.startswith(tempfile.gettempdir()):
-                    shutil.rmtree(tts_dir, ignore_errors=True)

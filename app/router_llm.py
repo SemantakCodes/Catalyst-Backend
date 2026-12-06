@@ -37,15 +37,14 @@ Output schema:
   "engine": "3d_contyer" | "2d_math",
   "scene": string (e.g. "projectile_motion", "function_plot"),
   "params": object (engine-native numeric/string params),
-  "storyboard": object|null (required for 2d_math; {title: string, scenes: [{component, params, narration}]}),
-  "narration": string (1-2 spoken sentences),
+  "storyboard": object|null (required for 2d_math; {title: string, scenes: [{component, params}]}),
   "steps": string[] (analytical formula/concept steps)
 }
 
 Rules:
-- Always include concise narration and steps.
+- Always include concise steps.
 - For 3d_contyer, params must contain v0, angle_deg, height, gravity.
-- For 2d_math, storyboard scenes: 2-3, each with component, params, narration.
+- For 2d_math, storyboard scenes: 2-3, each with component and params.
 - Use defaults from the menu if user values are missing.
 - Return valid JSON only.
 """
@@ -195,194 +194,160 @@ def _storyboard(title: str, scenes: list[dict]) -> dict:
     return {"title": title, "scenes": scenes}
 
 
-def _scene(component: str, params: dict, narration: str, seconds: float = 5.5) -> dict:
-    return {"component": component, "params": params, "narration": narration}
+def _scene(component: str, params: dict) -> dict:
+    return {"component": component, "params": params}
 
 
 def _2d_menu(scene_slug: str, params: dict) -> tuple[str, dict, list[str]]:
-    """Return (narration, storyboard, steps) for a known 2D scene slug."""
+    """Return (title, storyboard, steps) for a known 2D scene slug."""
     steps: list[str] = []
 
     if scene_slug == "binary_search_tree":
         values = params.get("values", [8, 3, 10, 1, 6, 14])
         traversal = params.get("traversal", "inorder")
-        narration = (
-            f"A binary search tree built from {values}, traversed in {traversal} order."
-        )
-        storyboard = _storyboard("Binary Search Tree", [
-            _scene("title_card", {"title": "Binary Search Tree", "subtitle": f"Insert: {values}"},
-                   "Building a binary search tree, then walking it.", 5.0),
-            _scene("binary_search_tree", {"values": values, "traversal": traversal},
-                   f"{traversal.capitalize()} traversal: visiting nodes in order.", 5.5),
-            _scene("callout", {"text": "BST search takes O(log n) on a balanced tree.", "kind": "takeaway"},
-                   "That is the binary search tree in a nutshell.", 5.0),
+        title = f"Binary Search Tree: {traversal}"
+        storyboard = _storyboard(title, [
+            _scene("title_card", {"title": "Binary Search Tree", "subtitle": f"Insert: {values}"}),
+            _scene("binary_search_tree", {"values": values, "traversal": traversal}),
+            _scene("callout", {"text": "BST search takes O(log n) on a balanced tree.", "kind": "takeaway"}),
         ])
         steps = [
             f"1. Insert values {values} into a binary search tree.",
             f"2. Perform {traversal} traversal to visit nodes in sorted order.",
             "3. Search time is O(log n) on a balanced tree, O(n) worst case.",
         ]
-        return narration, storyboard, steps
+        return title, storyboard, steps
 
     if scene_slug == "neural_network":
         layers = params.get("layers", [3, 5, 4, 2])
-        narration = f"A feed-forward neural network with layers {layers}."
-        storyboard = _storyboard("Neural Network", [
-            _scene("title_card", {"title": "Neural Network", "subtitle": f"Layers: {layers}"},
-                   "Visualizing a feed-forward neural network layer by layer.", 5.0),
-            _scene("neural_network", {"layers": layers, "forward_pass": True},
-                   "Forward pass: activations flow from input to output.", 5.5),
-            _scene("callout", {"text": "Each layer transforms the input toward the output.", "kind": "takeaway"},
-                   "That is the neural network in a nutshell.", 5.0),
+        title = f"Neural Network: {layers}"
+        storyboard = _storyboard(title, [
+            _scene("title_card", {"title": "Neural Network", "subtitle": f"Layers: {layers}"}),
+            _scene("neural_network", {"layers": layers, "forward_pass": True}),
+            _scene("callout", {"text": "Each layer transforms the input toward the output.", "kind": "takeaway"}),
         ])
         steps = [
             f"1. Define layer sizes: {layers}.",
             "2. Propagate input forward through weighted layers.",
             "3. Apply activation at each neuron to produce output.",
         ]
-        return narration, storyboard, steps
+        return title, storyboard, steps
 
     if scene_slug == "bar_chart":
         labels = params.get("labels", ["A", "B", "C"])
         values = params.get("values", [3, 5, 4])
         title = params.get("title", "Bar Chart")
-        narration = f"A bar chart comparing {title.lower()}."
-        storyboard = _storyboard("Bar Chart", [
-            _scene("title_card", {"title": title, "subtitle": "Comparing values"},
-                   f"Bar chart showing {title}.", 5.0),
-            _scene("bar_chart", {"labels": labels, "values": values, "title": title},
-                   "Each bar height encodes its value.", 5.5),
-            _scene("callout", {"text": "The tallest bar represents the maximum value.", "kind": "takeaway"},
-                   "That is the bar chart in a nutshell.", 5.0),
+        storyboard = _storyboard(title, [
+            _scene("title_card", {"title": title, "subtitle": "Comparing values"}),
+            _scene("bar_chart", {"labels": labels, "values": values, "title": title}),
+            _scene("callout", {"text": "The tallest bar represents the maximum value.", "kind": "takeaway"}),
         ])
         steps = [
             f"1. Categories: {labels}.",
             f"2. Values: {values}.",
             "3. Bar height is proportional to value.",
         ]
-        return narration, storyboard, steps
+        return title, storyboard, steps
 
     if scene_slug == "function_plot":
         expression = params.get("expression", "sin(x)")
         title = params.get("title", "Function Plot")
-        narration = f"Plotting the function {expression}."
-        storyboard = _storyboard("Function Plot", [
-            _scene("title_card", {"title": title, "subtitle": f"y = {expression}"},
-                   f"Plotting y = {expression}.", 5.0),
+        storyboard = _storyboard(title, [
+            _scene("title_card", {"title": title, "subtitle": f"y = {expression}"}),
             _scene("function_plot", {"expression": expression, "title": title,
-                                    "x_label": "x", "y_label": "y"},
-                   f"The curve of y = {expression}.", 5.5),
-            _scene("callout", {"text": f"y = {expression} visualized on Cartesian axes.", "kind": "takeaway"},
-                   "That is the function plot in a nutshell.", 5.0),
+                                    "x_label": "x", "y_label": "y"}),
+            _scene("callout", {"text": f"y = {expression} visualized on Cartesian axes.", "kind": "takeaway"}),
         ])
         steps = [
             f"1. Function: y = {expression}.",
             "2. Sample x across the domain.",
             "3. Plot y values as a continuous curve.",
         ]
-        return narration, storyboard, steps
+        return title, storyboard, steps
 
     if scene_slug == "circuit":
         elements = params.get("elements", ["battery:12 V", "resistor:R", "lamp:L"])
         title = params.get("title", "Series Circuit")
-        narration = f"A series circuit: {', '.join(elements)}."
-        storyboard = _storyboard("Series Circuit", [
-            _scene("title_card", {"title": title, "subtitle": "Current flow"},
-                   f"Circuit: {title}.", 5.0),
-            _scene("circuit", {"elements": elements, "title": title},
-                   "Animated current flows around the closed loop.", 5.5),
-            _scene("callout", {"text": "Current is the same everywhere in a series circuit.", "kind": "takeaway"},
-                   "That is the series circuit in a nutshell.", 5.0),
+        storyboard = _storyboard(title, [
+            _scene("title_card", {"title": title, "subtitle": "Current flow"}),
+            _scene("circuit", {"elements": elements, "title": title}),
+            _scene("callout", {"text": "Current is the same everywhere in a series circuit.", "kind": "takeaway"}),
         ])
         steps = [
             f"1. Elements: {', '.join(elements)}.",
             "2. Current flows around the closed loop.",
             "3. Series current is identical through each element.",
         ]
-        return narration, storyboard, steps
+        return title, storyboard, steps
 
     if scene_slug == "synchronous_motor":
         poles = params.get("poles", 2)
         frequency_hz = params.get("frequency_hz", 50)
         ns = 120 * frequency_hz / poles
-        narration = (
-            f"A synchronous motor with {poles} poles at {frequency_hz} Hz runs at exactly {ns:g} rpm."
-        )
-        storyboard = _storyboard("Synchronous Motor", [
-            _scene("title_card", {"title": "Synchronous Motor", "subtitle": f"Ns = {ns:g} rpm"},
-                   "The rotor locks onto the rotating stator field.", 5.0),
-            _scene("synchronous_motor", {"poles": poles, "frequency_hz": frequency_hz},
-                   "Rotor turns at exactly synchronous speed.", 5.5),
-            _scene("callout", {"text": "The motor runs at exactly synchronous speed, no slip.", "kind": "takeaway"},
-                   "That is the synchronous motor in a nutshell.", 5.0),
+        title = f"Synchronous Motor: Ns = {ns:g} rpm"
+        storyboard = _storyboard(title, [
+            _scene("title_card", {"title": "Synchronous Motor", "subtitle": f"Ns = {ns:g} rpm"}),
+            _scene("synchronous_motor", {"poles": poles, "frequency_hz": frequency_hz}),
+            _scene("callout", {"text": "The motor runs at exactly synchronous speed, no slip.", "kind": "takeaway"}),
         ])
         steps = [
             f"1. Poles: {poles}, supply: {frequency_hz} Hz.",
             f"2. Synchronous speed Ns = 120 × {frequency_hz} / {poles} = {ns:g} rpm.",
             "3. Rotor locks to the rotating field (zero slip).",
         ]
-        return narration, storyboard, steps
+        return title, storyboard, steps
 
     if scene_slug == "pid_response":
         plant = params.get("plant", "second_order")
         kp = params.get("kp", 1.0)
         ki = params.get("ki", 0.1)
         kd = params.get("kd", 0.01)
-        narration = f"PID response: Kp={kp}, Ki={ki}, Kd={kd} on a {plant} plant."
-        storyboard = _storyboard("PID Response", [
-            _scene("title_card", {"title": "PID Control", "subtitle": f"Plant: {plant}"},
-                   "PID tuning on a step response.", 5.0),
-            _scene("pid_response", {"plant": plant, "kp": kp, "ki": ki, "kd": kd},
-                   "Proportional, integral, and derivative terms shape the response.", 5.5),
-            _scene("callout", {"text": "Derivative action damps overshoot; integral closes steady-state error.", "kind": "takeaway"},
-                   "That is PID control in a nutshell.", 5.0),
+        title = f"PID Control: {plant}"
+        storyboard = _storyboard(title, [
+            _scene("title_card", {"title": "PID Control", "subtitle": f"Plant: {plant}"}),
+            _scene("pid_response", {"plant": plant, "kp": kp, "ki": ki, "kd": kd}),
+            _scene("callout", {"text": "Derivative action damps overshoot; integral closes steady-state error.", "kind": "takeaway"}),
         ])
         steps = [
             f"1. Plant: {plant}.",
             f"2. Gains: Kp={kp}, Ki={ki}, Kd={kd}.",
             "3. Integral removes offset; derivative reduces overshoot.",
         ]
-        return narration, storyboard, steps
+        return title, storyboard, steps
 
     if scene_slug == "cpu_pipeline":
         program = params.get("program", ["ADD", "LOAD", "STORE", "JUMP"])
         forwarding = params.get("forwarding", True)
         branch_policy = params.get("branch_policy", "predict not taken")
-        narration = f"A 5-stage CPU pipeline: {', '.join(program)}."
-        storyboard = _storyboard("CPU Pipeline", [
-            _scene("title_card", {"title": "CPU Pipeline", "subtitle": "5 stages: IF ID EX MEM WB"},
-                   "Cycle-by-cycle pipeline execution.", 5.0),
+        title = "CPU Pipeline"
+        storyboard = _storyboard(title, [
+            _scene("title_card", {"title": "CPU Pipeline", "subtitle": "5 stages: IF ID EX MEM WB"}),
             _scene("cpu_pipeline", {"program": program, "forwarding": forwarding,
-                                    "branch_policy": branch_policy},
-                   "Instructions flow through IF, ID, EX, MEM, WB stages.", 5.5),
-            _scene("callout", {"text": "Forwarding reduces data hazards; stalls handle structural conflicts.", "kind": "takeaway"},
-                   "That is the CPU pipeline in a nutshell.", 5.0),
+                                    "branch_policy": branch_policy}),
+            _scene("callout", {"text": "Forwarding reduces data hazards; stalls handle structural conflicts.", "kind": "takeaway"}),
         ])
         steps = [
             f"1. Program: {', '.join(program)}.",
             "2. Five stages: Fetch, Decode, Execute, Memory, Writeback.",
             "3. Forwarding bypasses results to avoid stalls.",
         ]
-        return narration, storyboard, steps
+        return title, storyboard, steps
 
     # Fallback: generic bullet_points explainer
     topic = params.get("topic", scene_slug)
-    narration = f"An explainer about {topic}."
-    storyboard = _storyboard(topic.replace("_", " ").title(), [
-        _scene("title_card", {"title": topic.replace("_", " ").title(), "subtitle": "Overview"},
-               f"Explaining {topic}.", 5.0),
+    title = topic.replace("_", " ").title()
+    storyboard = _storyboard(title, [
+        _scene("title_card", {"title": title, "subtitle": "Overview"}),
         _scene("bullet_points", {"heading": f"Key ideas: {topic}",
-                                 "points": ["Concept definition", "How it works", "Why it matters"]},
-               "Three key points about the topic.", 5.5),
-        _scene("callout", {"text": f"{topic} explained.", "kind": "takeaway"},
-               "That is the explainer in a nutshell.", 5.0),
+                                 "points": ["Concept definition", "How it works", "Why it matters"]}),
+        _scene("callout", {"text": f"{topic} explained.", "kind": "takeaway"}),
     ])
     steps = [
         f"1. Define {topic}.",
         "2. Explain the mechanism.",
         "3. Summarize the takeaway.",
     ]
-    return narration, storyboard, steps
+    return title, storyboard, steps
 
 
 def _classify_2d(prompt_lower: str) -> str | None:
@@ -427,6 +392,7 @@ def offline_mock(prompt: str) -> RouterOutput:
     scene_slug = _classify_2d(p)
 
     if scene_slug and not is_physics:
+        # --- 2D math explainer ---
         params: dict = {}
         m = re.search(r"(\d+(?:\.\d+)?)\s*pole", p)
         if m:
@@ -435,16 +401,17 @@ def offline_mock(prompt: str) -> RouterOutput:
         if m:
             params["frequency_hz"] = float(m.group(1))
 
-        narration, storyboard, steps = _2d_menu(scene_slug, params)
+        title, storyboard, steps = _2d_menu(scene_slug, params)
 
         return RouterOutput(
             engine="2d_math",
             scene=scene_slug,
-            params={"storyboard": storyboard, "seconds": 5.5, "quality": "low", "workers": 2, **params},
-            narration=narration,
+            params={"storyboard": storyboard, "seconds": 5.0, "quality": "low", "workers": 2, **params},
             steps=steps,
+            storyboard=storyboard,
         )
 
+    # --- 3D physics (default) ---
     params = dict(DEFAULT_PARAMS)
     m = re.search(r"(\d+(?:\.\d+)?)\s*m/?s", p)
     if m:
@@ -478,16 +445,11 @@ def offline_mock(prompt: str) -> RouterOutput:
         f"3. Horizontal range: x = vx * t = {range_x:.2f} m",
         f"4. Max height: h_max = h + vy^2 / (2g) = {max_h:.2f} m",
     ]
-    narration = (
-        f"A projectile launched at {v0:.0f} m/s and {angle:.0f}° from {h:.0f} m "
-        f"lands after about {t_flight:.1f} s, traveling {range_x:.0f} m horizontally."
-    )
 
     return RouterOutput(
         engine="3d_contyer",
         scene="projectile_motion",
         params=params,
-        narration=narration,
         steps=steps,
     )
 

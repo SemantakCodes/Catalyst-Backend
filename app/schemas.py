@@ -6,7 +6,6 @@ class RouterOutput(BaseModel):
     engine: Literal["3d_contyer", "2d_math"]
     scene: str
     params: dict[str, Any]
-    narration: str
     steps: list[str]
     storyboard: dict[str, Any] | None = None
 
@@ -22,18 +21,17 @@ class RenderRequest(BaseModel):
     scene: str
     params: dict[str, Any]
     storyboard: dict[str, Any] | None = None
-    narration: str | None = None
     mode: Literal["direct", "topic"] = "direct"
 
 
 class JobResponse(BaseModel):
     job_id: str
-    status: Literal["queued", "routing", "synthesizing_audio", "rendering_video", "done", "failed"]
+    status: Literal["queued", "routing", "rendering_video", "done", "failed"]
     engine: str
     scene: str
     params: dict[str, Any]
     steps: list[str]
-    stage: Literal["queued", "routing", "synthesizing_audio", "rendering_video", "done", "failed"]
+    stage: Literal["queued", "routing", "rendering_video", "done", "failed"]
     video_url: str | None = None
     cached: bool = False
     render_time_sec: float | None = None

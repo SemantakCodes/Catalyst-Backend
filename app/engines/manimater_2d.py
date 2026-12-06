@@ -1,9 +1,7 @@
 import asyncio
 import json
 import os
-import shutil
 import subprocess
-import tempfile
 from typing import Any
 
 from app.engines.base import BaseEngineAdapter
@@ -31,7 +29,8 @@ class Manimater2DAdapter(BaseEngineAdapter):
         return json.dumps(ordered, sort_keys=True, separators=(",", ":"))
 
     async def render(self, job_id: str, params: dict, work_dir: str,
-                     narration: str | None, voice: str = "en-US-AriaNeural",
+                     narration: str | None = None,
+                     voice: str = "en-US-AriaNeural",
                      audio_path: str | None = None) -> str:
         os.makedirs("outputs", exist_ok=True)
         out_path = os.path.join(work_dir, "output.mp4")
@@ -42,10 +41,7 @@ class Manimater2DAdapter(BaseEngineAdapter):
             "seconds": float(params.get("seconds", 6.0)),
             "quality": str(params.get("quality", "low")),
             "workers": int(params.get("workers", 2)),
-            "tts_voice": voice,
         }
-        if narration:
-            job["narration"] = narration
 
         job_path = os.path.join(work_dir, "job.json")
         with open(job_path, "w") as f:

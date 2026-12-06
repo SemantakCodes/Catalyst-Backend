@@ -18,7 +18,6 @@ class Settings(BaseSettings):
     MANIMATER_PYTHON: str = "./engines/math_2d/manimater/.venv/Scripts/python.exe"
     MANIMATER_DIR: str = "./engines/math_2d/manimater"
     RENDER_TIMEOUT_SEC: int = 180
-    TTS_VOICE: str = "en-US-AriaNeural"
     MAX_JOBS: int = 200
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import subprocess
 from typing import Any
@@ -26,37 +27,35 @@ class Contyer3DAdapter(BaseEngineAdapter):
         return json.dumps(ordered, sort_keys=True, separators=(",", ":"))
 
     async def render(self, job_id: str, params: dict, work_dir: str,
-                     narration: str | None, voice: str = "en-US-AriaNeural",
+                     narration: str | None = None,
+                     voice: str = "en-US-AriaNeural",
                      audio_path: str | None = None) -> str:
         os.makedirs("outputs", exist_ok=True)
         out_path = os.path.join(work_dir, "output.mp4")
+
+        # Compute duration from projectile flight time, clamped to 5-10s.
+        v0 = float(params.get("v0", 40.0))
+        angle = float(params.get("angle_deg", 45.0))
+        h = float(params.get("height", 12.0))
+        g = float(params.get("gravity", 9.81))
+        rad = math.radians(angle)
+        vy = v0 * math.sin(rad)
+        t_flight = (vy + math.sqrt(vy * vy + 2 * g * h)) / g
+        duration_sec = max(5.0, min(10.0, round(t_flight + 0.5, 2)))
 
         scene_dict = {
             "scene": params.get("scene", "projectile"),
             "width": 1280,
             "height": 720,
             "fps": 30,
-            "durationSec": 7.0,
+            "durationSec": duration_sec,
             "params": params,
         }
         scene_path = os.path.join(work_dir, "scene.json")
         with open(scene_path, "w") as f:
             json.dump(scene_dict, f)
 
-        duration_sec = scene_dict["durationSec"]
-
-        # If audio_path was pre-computed (TTS done before semaphore), use it;
-        # otherwise synthesize here as a fallback.
-        if audio_path is None and narration:
-            from app.tts import tts_with_duration
-            audio_path, duration_sec = await tts_with_duration(narration, work_dir, voice)
-            scene_dict["durationSec"] = duration_sec
-            with open(scene_path, "w") as f:
-                json.dump(scene_dict, f)
-
         cmd = ["dotnet", self.dll_path, "--input", scene_path, "--output", out_path]
-        if audio_path:
-            cmd.extend(["--audio", audio_path])
 
         # .NET on Windows can choke on redirected pipes with verbose stdout; send stdout to DEVNULL,
         # capture stderr only for error diagnostics.
@@ -77,8 +76,7 @@ class Contyer3DAdapter(BaseEngineAdapter):
             await proc.wait()
             raise TimeoutError(f"Contyer.CLI render timed out after {settings.RENDER_TIMEOUT_SEC}s")
 
-        # Contyer.CLI quirk: exits 3 with "The pipe has been ended" when --audio is used,
-        # but still produces a valid output file. Treat exit 3 as success if output exists.
+        # Contyer.CLI quirk: exits 3 with "The pipe has been ended" but still produces valid output.
         output_ok = os.path.exists(out_path) and os.path.getsize(out_path) > 0
         if proc.returncode not in (0, 3) or not output_ok:
             raise RuntimeError(

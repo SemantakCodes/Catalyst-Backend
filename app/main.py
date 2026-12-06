@@ -1,29 +1,30 @@
 import asyncio
-import os
 import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import ValidationError
 
 from app.config import settings
+from app.router_llm import resize_image_for_vision, route
 from app.schemas import JobResponse, RenderRequest, RouterOutput
-from app.router_llm import route, resize_image_for_vision
-from app.workers import render_job, get_job, JOBS
+from app.workers import _new_job, get_job, render_job
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+OUTPUTS_DIR = BASE_DIR / "outputs"
+TMP_DIR = BASE_DIR / "tmp"
 
 _TRACKED_TASKS: set[asyncio.Task] = set()
 
 
 def _cleanup_tmp() -> None:
     """Remove orphaned files in tmp/."""
-    tmp_dir = Path("tmp")
-    if tmp_dir.exists():
-        for child in tmp_dir.iterdir():
+    if TMP_DIR.exists():
+        for child in TMP_DIR.iterdir():
             try:
                 if child.is_file():
                     child.unlink()
@@ -33,22 +34,23 @@ def _cleanup_tmp() -> None:
                 pass
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # --- Startup ---
-    os.makedirs("outputs", exist_ok=True)
-    os.makedirs("tmp", exist_ok=True)
-
-    # Verify critical binaries / files.
-    from shutil import which
-    checks = {
-        "dotnet": bool(which("dotnet")),
-        "ffmpeg": bool(which("ffmpeg")),
-        "ffprobe": bool(which("ffprobe")),
+def _dependency_checks() -> dict[str, bool]:
+    return {
+        "dotnet": bool(shutil.which("dotnet")),
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ffprobe": bool(shutil.which("ffprobe")),
         "contyer_dll": Path(settings.contyer_dll_resolved).exists(),
         "manimater_python": Path(settings.manimater_python_resolved).exists(),
     }
-    print(f"[startup] dependency checks: {checks}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # --- Startup ---
+    OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+
+    print(f"[startup] dependency checks: {_dependency_checks()}")
     print(f"[startup] LLM_MODE={settings.LLM_MODE}")
 
     yield
@@ -67,13 +69,15 @@ app = FastAPI(title="Catalyst Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://localhost:5173", "https://*.vercel.app"],
+    allow_origins=["http://localhost:3000", "http://localhost:5173"],
+    allow_origin_regex=r"^https://.*\.vercel\.app$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-app.mount("/videos", StaticFiles(directory="outputs"), name="videos")
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/videos", StaticFiles(directory=str(OUTPUTS_DIR), check_dir=False), name="videos")
 
 
 def _track_task(coro) -> asyncio.Task:
@@ -85,13 +89,8 @@ def _track_task(coro) -> asyncio.Task:
 
 @app.get("/health")
 async def health():
-    from shutil import which
     return {
-        "dotnet": bool(which("dotnet")),
-        "ffmpeg": bool(which("ffmpeg")),
-        "ffprobe": bool(which("ffprobe")),
-        "contyer_dll": Path(settings.contyer_dll_resolved).exists(),
-        "manimater_python": Path(settings.manimater_python_resolved).exists(),
+        **_dependency_checks(),
         "llm_mode": settings.LLM_MODE,
         "status": "ok",
     }
@@ -99,7 +98,6 @@ async def health():
 
 @app.post("/generate")
 async def generate(
-    background_tasks: BackgroundTasks,
     prompt: str | None = Form(default=None),
     image: UploadFile | None = File(default=None),
 ):
@@ -108,36 +106,31 @@ async def generate(
 
     job_id = str(uuid.uuid4())
     image_path: str | None = None
-    tmp_file: str | None = None
+    tmp_file: Path | None = None
 
-    if image:
-        os.makedirs("tmp", exist_ok=True)
-        tmp_file = os.path.join("tmp", f"{uuid.uuid4()}_{image.filename}")
-        with open(tmp_file, "wb") as f:
-            shutil.copyfileobj(image.file, f)
-        image_path = resize_image_for_vision(tmp_file)
+    try:
+        if image:
+            TMP_DIR.mkdir(parents=True, exist_ok=True)
+            safe_name = Path(image.filename or "upload.jpg").name
+            tmp_file = TMP_DIR / f"{uuid.uuid4()}_{safe_name}"
+            with open(tmp_file, "wb") as f:
+                shutil.copyfileobj(image.file, f)
+            image_path = resize_image_for_vision(str(tmp_file))
 
-    # Route (AI router) — this can be slow for ollama/gemini; do it inline
-    # so we return a 400/502 quickly if the LLM is unreachable.
-    router_out: RouterOutput = await route(prompt or "", image_path)
+        # Route inline so we surface LLM errors immediately.
+        router_out: RouterOutput = await route(prompt or "", image_path)
+    finally:
+        for path_item in {str(tmp_file) if tmp_file else None, image_path}:
+            if path_item:
+                try:
+                    Path(path_item).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-    # Clean up uploaded image once routing is done.
-    if tmp_file and os.path.exists(tmp_file):
-        try:
-            os.remove(tmp_file)
-        except OSError:
-            pass
-    if image_path and image_path != tmp_file and os.path.exists(image_path):
-        try:
-            os.remove(image_path)
-        except OSError:
-            pass
-
-    from app.workers import _new_job
-    # Merge storyboard into params for 2d_math engine
     render_params = dict(router_out.params)
     if router_out.storyboard:
         render_params["storyboard"] = router_out.storyboard
+
     _new_job(
         job_id,
         engine=router_out.engine,
@@ -153,7 +146,6 @@ async def generate(
             scene=router_out.scene,
             params=render_params,
             steps=router_out.steps,
-            narration=router_out.narration,
         )
 
     _track_task(_pipeline())
@@ -161,16 +153,14 @@ async def generate(
 
 
 @app.post("/render")
-async def render_direct(req: RenderRequest, background_tasks: BackgroundTasks):
+async def render_direct(req: RenderRequest):
     """Direct structured render, bypassing the AI router."""
     job_id = str(uuid.uuid4())
 
-    # Merge storyboard into params for 2d_math engine
     render_params = dict(req.params)
     if req.storyboard:
         render_params["storyboard"] = req.storyboard
 
-    from app.workers import _new_job
     _new_job(
         job_id,
         engine=req.engine,
@@ -180,15 +170,12 @@ async def render_direct(req: RenderRequest, background_tasks: BackgroundTasks):
     )
 
     async def _pipeline():
-        # For 2D direct mode, params may contain a storyboard; pass narration through.
-        narration = req.narration
         await render_job(
             job_id,
             engine=req.engine,
             scene=req.scene,
             params=render_params,
             steps=[],
-            narration=narration,
         )
 
     _track_task(_pipeline())
@@ -200,7 +187,14 @@ async def get_job_endpoint(job_id: str):
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
-    # Build a clean response without internal fields.
+
+    if job["status"] in ("done", "failed") and job.get("render_time_sec") is not None:
+        elapsed = job["render_time_sec"]
+    elif job.get("_started_at"):
+        elapsed = round(time.time() - job["_started_at"], 3)
+    else:
+        elapsed = None
+
     return {
         "job_id": job["job_id"],
         "status": job["status"],
@@ -212,6 +206,6 @@ async def get_job_endpoint(job_id: str):
         "video_url": job["video_url"],
         "cached": job["cached"],
         "render_time_sec": job["render_time_sec"],
-        "elapsed_sec": round(time.time() - job["_started_at"], 3) if job.get("_started_at") else None,
+        "elapsed_sec": elapsed,
         "error": job["error"],
     }

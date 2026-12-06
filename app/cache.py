@@ -6,12 +6,11 @@ import subprocess
 from app.config import settings
 
 
-def cache_key(engine: str, scene: str, params: dict, narration: str | None = None) -> str:
+def cache_key(engine: str, scene: str, params: dict) -> str:
     normalized = {
         "engine": engine,
         "scene": scene,
         "params": {k: params[k] for k in sorted(params)} if params else {},
-        "narration": hashlib.sha256((narration or "").encode()).hexdigest()[:16],
     }
     payload = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(payload).hexdigest()
