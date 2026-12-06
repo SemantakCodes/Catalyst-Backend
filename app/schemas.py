@@ -1,5 +1,5 @@
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class RouterOutput(BaseModel):
@@ -8,6 +8,13 @@ class RouterOutput(BaseModel):
     params: dict[str, Any]
     narration: str
     steps: list[str]
+    storyboard: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _require_storyboard_for_2d(self) -> "RouterOutput":
+        if self.engine == "2d_math" and not self.storyboard:
+            raise ValueError("storyboard is required when engine is '2d_math'")
+        return self
 
 
 class RenderRequest(BaseModel):

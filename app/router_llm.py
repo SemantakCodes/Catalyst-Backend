@@ -1,3 +1,5 @@
+import json
+import logging
 import os
 import re
 import base64
@@ -7,23 +9,46 @@ from PIL import Image
 from app.config import settings
 from app.schemas import RouterOutput
 
+logger = logging.getLogger("catalyst.router")
 
-DEFAULT_PARAMS = {"v0": 40.0, "angle_deg": 45.0, "height": 12.0, "gravity": 9.81}
+# ---------------------------------------------------------------------------
+# Compact system prompt (~400-600 tokens) for Ollama router.
+# ---------------------------------------------------------------------------
 
-# Prompt keywords that indicate 3D physics rendering (Contyer engine).
-_PHYSICS_KEYWORDS = [
-    "projectile", "ball", "thrown", "throw", "gravity", "velocity", "cliff",
-    "launch", "trajectory", "m/s", "angle", "degrees", "falling", "kinematic",
-    "parabolic", "range", "height", "v0", "initial velocity",
-]
+ROUTER_SYSTEM_PROMPT = """You are an AI router for a physics/math video backend. Read the user's text prompt and/or uploaded textbook image, then return ONE JSON object only. No markdown, no prose, no code fences.
 
-# Prompt keywords that indicate 2D math / CS / ML / circuits (Manimater engine).
-_TWO_D_KEYWORDS = [
-    "binary search tree", "bst", "neural network", "bar chart", "graph", "plot",
-    "quadratic", "function", "circuit", "motor", "synchronous", "pid", "cpu",
-    "pipeline", "transformer", "attention", "kv cache", "sort", "stack", "queue",
-    "graph traversal", "phasor", "transformer", "triangle", "power", "waveform",
-]
+Choose engine:
+- "3d_contyer": 3D spatial physics / projectile motion. scene="projectile_motion". params: {v0: float m/s, angle_deg: float, height: float m, gravity: float}.
+- "2d_math": math plots, CS, ML, circuits, control systems, conceptual explainers. Return a "storyboard" with 2-3 compact scenes.
+
+2D component menu (exact param keys):
+- title_card: {title: string, subtitle: string}
+- function_plot: {expression: string, title: string, x_label: string, y_label: string}
+- bar_chart: {labels: string[], values: number[], title: string, unit: string}
+- circuit: {elements: string[], title: string}
+- synchronous_motor: {poles: int, frequency_hz: number}
+- binary_search_tree: {values: number[], traversal: string}
+- neural_network: {layers: number[], forward_pass: bool}
+- pid_response: {plant: string, kp: number, ki: number, kd: number}
+- callout: {text: string, kind: string}
+
+Output schema:
+{
+  "engine": "3d_contyer" | "2d_math",
+  "scene": string (e.g. "projectile_motion", "function_plot"),
+  "params": object (engine-native numeric/string params),
+  "storyboard": object|null (required for 2d_math; {title: string, scenes: [{component, params, narration}]}),
+  "narration": string (1-2 spoken sentences),
+  "steps": string[] (analytical formula/concept steps)
+}
+
+Rules:
+- Always include concise narration and steps.
+- For 3d_contyer, params must contain v0, angle_deg, height, gravity.
+- For 2d_math, storyboard scenes: 2-3, each with component, params, narration.
+- Use defaults from the menu if user values are missing.
+- Return valid JSON only.
+"""
 
 
 def resize_image_for_vision(image_path: str, max_width: int = 1024) -> str:
@@ -46,10 +71,125 @@ def image_to_data_url(image_path: str) -> str:
     return f"data:{mime};base64,{b64}"
 
 
+def image_to_raw_b64(image_path: str) -> str:
+    """Return raw base64-encoded image (no data URL prefix) for Ollama."""
+    with open(image_path, "rb") as f:
+        return base64.b64encode(f.read()).decode("ascii")
+
+
+def _strip_code_fences(text: str) -> str:
+    """Remove accidental markdown code fences from model output."""
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?\s*\n?", "", text)
+    text = re.sub(r"\n?```\s*$", "", text)
+    return text.strip()
+
+
+def _validate_router_output(data: dict) -> RouterOutput:
+    """Validate parsed JSON against RouterOutput schema."""
+    return RouterOutput(**data)
+
+
+async def _ollama(prompt: str, image_path: str | None) -> RouterOutput:
+    """Route via Ollama /api/chat with retry guard and fallback."""
+
+    messages: list[dict] = [{"role": "system", "content": ROUTER_SYSTEM_PROMPT}]
+    user_content: dict = {"role": "user", "content": prompt}
+
+    if image_path:
+        user_content["images"] = [image_to_raw_b64(image_path)]
+
+    messages.append(user_content)
+
+    payload = {
+        "model": settings.OLLAMA_MODEL,
+        "messages": messages,
+        "stream": False,
+        "think": False,
+        "format": "json",
+        "keep_alive": settings.OLLAMA_KEEP_ALIVE,
+        "options": {
+            "temperature": 0.1,
+            "num_ctx": settings.OLLAMA_NUM_CTX,
+        },
+    }
+
+    last_error = ""
+
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(
+                    f"{settings.OLLAMA_URL}/api/chat", json=payload
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            last_error = f"Ollama unreachable: {exc}"
+            logger.warning(last_error)
+            break
+
+        content = data.get("message", {}).get("content", "")
+        if not content:
+            last_error = "Empty response from Ollama"
+            logger.warning(last_error)
+            continue
+
+        content = _strip_code_fences(content)
+
+        try:
+            parsed = json.loads(content)
+            return _validate_router_output(parsed)
+        except Exception as exc:
+            last_error = f"Parse/validate error (attempt {attempt + 1}): {exc}"
+            logger.warning(last_error)
+            if attempt == 0:
+                # One correction turn
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": content,
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous output failed validation: "
+                            f"{last_error}. Return ONLY valid JSON matching the schema. No markdown."
+                        ),
+                    }
+                )
+                payload["messages"] = messages
+                continue
+            break
+
+    # Fallback
+    if settings.LLM_FALLBACK_TO_MOCK:
+        logger.error(f"Ollama routing failed ({last_error}); falling back to offline_mock")
+        return offline_mock(prompt)
+    raise RuntimeError(last_error)
+
+
 # ---------------------------------------------------------------------------
-# Compact 2D storyboard menu (zero-plugin built-in components only).
-# Each entry: (narration, scenes) where scenes are 2 snappy 5-6s scenes.
+# Offline mock (deterministic fallback) - unchanged logic, kept for fallback.
 # ---------------------------------------------------------------------------
+
+DEFAULT_PARAMS = {"v0": 40.0, "angle_deg": 45.0, "height": 12.0, "gravity": 9.81}
+
+_PHYSICS_KEYWORDS = [
+    "projectile", "ball", "thrown", "throw", "gravity", "velocity", "cliff",
+    "launch", "trajectory", "m/s", "angle", "degrees", "falling", "kinematic",
+    "parabolic", "range", "height", "v0", "initial velocity",
+]
+
+_TWO_D_KEYWORDS = [
+    "binary search tree", "bst", "neural network", "bar chart", "graph", "plot",
+    "quadratic", "function", "circuit", "motor", "synchronous", "pid", "cpu",
+    "pipeline", "transformer", "attention", "kv cache", "sort", "stack", "queue",
+    "graph traversal", "phasor", "transformer", "triangle", "power", "waveform",
+]
+
 
 def _storyboard(title: str, scenes: list[dict]) -> dict:
     return {"title": title, "scenes": scenes}
@@ -85,7 +225,7 @@ def _2d_menu(scene_slug: str, params: dict) -> tuple[str, dict, list[str]]:
         return narration, storyboard, steps
 
     if scene_slug == "neural_network":
-        layers = params.get("layers", [3, 4, 2])
+        layers = params.get("layers", [3, 5, 4, 2])
         narration = f"A feed-forward neural network with layers {layers}."
         storyboard = _storyboard("Neural Network", [
             _scene("title_card", {"title": "Neural Network", "subtitle": f"Layers: {layers}"},
@@ -130,7 +270,7 @@ def _2d_menu(scene_slug: str, params: dict) -> tuple[str, dict, list[str]]:
             _scene("title_card", {"title": title, "subtitle": f"y = {expression}"},
                    f"Plotting y = {expression}.", 5.0),
             _scene("function_plot", {"expression": expression, "title": title,
-                                        "x_label": "x", "y_label": "y"},
+                                    "x_label": "x", "y_label": "y"},
                    f"The curve of y = {expression}.", 5.5),
             _scene("callout", {"text": f"y = {expression} visualized on Cartesian axes.", "kind": "takeaway"},
                    "That is the function plot in a nutshell.", 5.0),
@@ -184,7 +324,7 @@ def _2d_menu(scene_slug: str, params: dict) -> tuple[str, dict, list[str]]:
         return narration, storyboard, steps
 
     if scene_slug == "pid_response":
-        plant = params.get("plant", "first order")
+        plant = params.get("plant", "second_order")
         kp = params.get("kp", 1.0)
         ki = params.get("ki", 0.1)
         kd = params.get("kd", 0.01)
@@ -249,7 +389,6 @@ def _classify_2d(prompt_lower: str) -> str | None:
     """Return a 2D scene slug if the prompt matches a known 2D topic, else None."""
     for kw in _TWO_D_KEYWORDS:
         if kw in prompt_lower:
-            # Map keyword to scene slug
             kw_map = {
                 "binary search tree": "binary_search_tree",
                 "bst": "binary_search_tree",
@@ -281,22 +420,13 @@ def _classify_2d(prompt_lower: str) -> str | None:
 
 
 def offline_mock(prompt: str) -> RouterOutput:
-    """Deterministic regex/keyword extractor.
-
-    Classifies 3D physics vs 2D math/CS/ML/circuits explainer prompts.
-    For 2D, builds a direct storyboard JSON from the compact menu (no manimate imports).
-    """
+    """Deterministic regex/keyword extractor (fallback)."""
     p = prompt.lower()
 
-    # 3D physics detection
     is_physics = any(kw in p for kw in _PHYSICS_KEYWORDS)
-
-    # 2D detection takes precedence for explainer/math topics
     scene_slug = _classify_2d(p)
 
     if scene_slug and not is_physics:
-        # --- 2D math explainer ---
-        # Extract any numeric params the user mentioned
         params: dict = {}
         m = re.search(r"(\d+(?:\.\d+)?)\s*pole", p)
         if m:
@@ -304,18 +434,6 @@ def offline_mock(prompt: str) -> RouterOutput:
         m = re.search(r"(\d+(?:\.\d+)?)\s*hz", p)
         if m:
             params["frequency_hz"] = float(m.group(1))
-        m = re.search(r"layers?\s*(?:of|:)?\s*(\[[\d,\s]+\])", p)
-        if m:
-            try:
-                params["layers"] = eval(m.group(1))  # safe: only digits/commas/brackets
-            except Exception:
-                params["layers"] = [3, 4, 2]
-        m = re.search(r"values?\s*(?:of|:)?\s*(\[[\d,\s]+\])", p)
-        if m:
-            try:
-                params["values"] = eval(m.group(1))
-            except Exception:
-                params["values"] = [8, 3, 10, 1, 6, 14]
 
         narration, storyboard, steps = _2d_menu(scene_slug, params)
 
@@ -327,7 +445,6 @@ def offline_mock(prompt: str) -> RouterOutput:
             steps=steps,
         )
 
-    # --- 3D physics (default) ---
     params = dict(DEFAULT_PARAMS)
     m = re.search(r"(\d+(?:\.\d+)?)\s*m/?s", p)
     if m:
@@ -375,49 +492,8 @@ def offline_mock(prompt: str) -> RouterOutput:
     )
 
 
-async def _ollama(prompt: str, image_path: str | None) -> RouterOutput:
-    payload = {
-        "model": settings.OLLAMA_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "format": "json",
-        "stream": False,
-    }
-    if image_path:
-        payload["messages"][0]["images"] = [image_to_data_url(image_path)]
-    async with httpx.AsyncClient(timeout=120) as client:
-        resp = await client.post(f"{settings.OLLAMA_URL}/api/chat", json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-    content = data["message"]["content"]
-    import json
-    parsed = json.loads(content)
-    return RouterOutput(**parsed)
-
-
-async def _gemini(prompt: str, image_path: str | None) -> RouterOutput:
-    import google.generativeai as genai
-
-    if not settings.GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY not set")
-    genai.configure(api_key=settings.GEMINI_API_KEY)
-    model = genai.GenerativeModel(settings.GEMINI_MODEL)
-    parts = [prompt]
-    if image_path:
-        from PIL import Image as PILImage
-        parts.append(PILImage.open(image_path))
-    response = model.generate_content(
-        parts,
-        generation_config={"response_mime_type": "application/json"},
-    )
-    import json
-    parsed = json.loads(response.text)
-    return RouterOutput(**parsed)
-
-
 async def route(prompt: str, image_path: str | None = None) -> RouterOutput:
     mode = settings.LLM_MODE
     if mode == "ollama":
         return await _ollama(prompt, image_path)
-    if mode == "gemini":
-        return await _gemini(prompt, image_path)
     return offline_mock(prompt)

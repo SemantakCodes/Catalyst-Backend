@@ -134,11 +134,15 @@ async def generate(
             pass
 
     from app.workers import _new_job
+    # Merge storyboard into params for 2d_math engine
+    render_params = dict(router_out.params)
+    if router_out.storyboard:
+        render_params["storyboard"] = router_out.storyboard
     _new_job(
         job_id,
         engine=router_out.engine,
         scene=router_out.scene,
-        params=router_out.params,
+        params=render_params,
         steps=router_out.steps,
     )
 
@@ -147,7 +151,7 @@ async def generate(
             job_id,
             engine=router_out.engine,
             scene=router_out.scene,
-            params=router_out.params,
+            params=render_params,
             steps=router_out.steps,
             narration=router_out.narration,
         )
@@ -160,12 +164,18 @@ async def generate(
 async def render_direct(req: RenderRequest, background_tasks: BackgroundTasks):
     """Direct structured render, bypassing the AI router."""
     job_id = str(uuid.uuid4())
+
+    # Merge storyboard into params for 2d_math engine
+    render_params = dict(req.params)
+    if req.storyboard:
+        render_params["storyboard"] = req.storyboard
+
     from app.workers import _new_job
     _new_job(
         job_id,
         engine=req.engine,
         scene=req.scene,
-        params=req.params,
+        params=render_params,
         steps=[],
     )
 
@@ -176,7 +186,7 @@ async def render_direct(req: RenderRequest, background_tasks: BackgroundTasks):
             job_id,
             engine=req.engine,
             scene=req.scene,
-            params=req.params,
+            params=render_params,
             steps=[],
             narration=narration,
         )

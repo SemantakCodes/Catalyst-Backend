@@ -182,10 +182,20 @@ def main(argv: list[str] | None = None) -> int:
 
     sb, errors = validate(storyboard)
     if errors:
-        print("Storyboard validation failed:", file=sys.stderr)
-        for e in errors:
-            print(f"  - {e}", file=sys.stderr)
-        return 1
+        # Normalize known fixable issues and retry once:
+        #   - callout kind must be one of ['takeaway', 'definition', 'warning']
+        valid_kinds = {"takeaway", "definition", "warning"}
+        for scene in storyboard.get("scenes", []):
+            if scene.get("component") == "callout":
+                kind = scene.get("params", {}).get("kind")
+                if kind not in valid_kinds:
+                    scene["params"]["kind"] = "takeaway"
+        sb, errors = validate(storyboard)
+        if errors:
+            print("Storyboard validation failed:", file=sys.stderr)
+            for e in errors:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
 
     scenes = sb.scenes
     print(f"Valid storyboard: {len(scenes)} scene(s)")
