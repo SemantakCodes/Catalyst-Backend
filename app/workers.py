@@ -4,15 +4,26 @@ import os
 import shutil
 import tempfile
 import time
+from collections import OrderedDict
 
-from app.cache import cache_key, cached_output_path, is_cached
+from app.cache import cache_key, cached_output_path, cached_temp_path, is_cached, validate_cached
 from app.config import settings
 from app.tts import tts_with_duration
+from app.engines import get_engine
 
-JOBS: dict[str, dict] = {}
+JOBS: OrderedDict[str, dict] = OrderedDict()
+RENDER_SEMAPHORE = asyncio.Semaphore(settings.MAX_CONCURRENT_RENDERS)
+
+_STAGE_ORDER = ["queued", "routing", "synthesizing_audio", "rendering_video", "done", "failed"]
 
 
-def _new_job(job_id: str, engine: str, scene: str, params: dict[str, float], steps: list[str]) -> None:
+def _evict_if_needed() -> None:
+    while len(JOBS) > settings.MAX_JOBS:
+        JOBS.popitem(last=False)
+
+
+def _new_job(job_id: str, engine: str, scene: str, params: dict, steps: list[str]) -> None:
+    now = time.time()
     JOBS[job_id] = {
         "job_id": job_id,
         "status": "queued",
@@ -20,95 +31,114 @@ def _new_job(job_id: str, engine: str, scene: str, params: dict[str, float], ste
         "scene": scene,
         "params": params,
         "steps": steps,
+        "stage": "queued",
         "video_url": None,
         "cached": False,
         "render_time_sec": None,
+        "elapsed_sec": None,
         "error": None,
+        "_started_at": now,
+        "_stage_at": now,
     }
+    _evict_if_needed()
+
+
+def _set_stage(job_id: str, stage: str) -> None:
+    if job_id in JOBS:
+        JOBS[job_id]["stage"] = stage
+        JOBS[job_id]["status"] = stage
+        JOBS[job_id]["_stage_at"] = time.time()
 
 
 def _set_job(job_id: str, **kwargs) -> None:
-    JOBS[job_id].update(kwargs)
+    if job_id in JOBS:
+        JOBS[job_id].update(kwargs)
 
 
-async def _run_3d_contyer(scene_dict: dict, output_path: str, audio_path: str | None) -> None:
-    cmd = ["dotnet", settings.CONTYER_DLL_PATH, "--input", scene_dict["_tmp_path"], "--output", output_path]
-    if audio_path:
-        cmd.extend(["--audio", audio_path])
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(f"Contyer.CLI failed (exit {proc.returncode}): {stderr.decode(errors='replace')}")
+def get_job(job_id: str) -> dict | None:
+    return JOBS.get(job_id)
 
 
-async def _run_2d_math(output_path: str) -> None:
-    stub = os.path.join("engines", "math_2d", "cli.py")
-    proc = await asyncio.create_subprocess_exec(
-        "python", stub, "--output", output_path,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(f"2D engine failed: {stderr.decode(errors='replace') or '2D engine not yet connected'}")
-
-
-async def render_job(job_id: str, engine: str, scene: str, params: dict[str, float],
-                     steps: list[str], narration: str) -> None:
-    _set_job(job_id, status="rendering")
+async def render_job(job_id: str, engine: str, scene: str, params: dict,
+                     steps: list[str], narration: str | None) -> None:
+    adapter = get_engine(engine)
     start = time.time()
+    canonical = adapter.canonical_cache_payload(params)
+    ckey = cache_key(engine, scene, params, narration)
+    out_path = cached_output_path(ckey)
+    temp_path = cached_temp_path(ckey)
 
-    key = cache_key(engine, scene, params)
-    out_path = cached_output_path(key)
+    # --- routing stage ---
+    _set_stage(job_id, "routing")
+    adapter.validate_request({"params": params})
 
-    if is_cached(key):
-        _set_job(job_id, status="done", video_url=f"/videos/{key}.mp4", cached=True,
-                 render_time_sec=time.time() - start)
+    # --- cache check ---
+    if validate_cached(ckey):
+        _set_job(job_id, status="done", stage="done", video_url=f"/videos/{ckey}.mp4",
+                 cached=True, render_time_sec=time.time() - start, elapsed_sec=time.time() - start)
         return
 
-    os.makedirs("outputs", exist_ok=True)
-    tmpdir = tempfile.mkdtemp(prefix="contyer_")
-    try:
-        scene_dict = {
-            "scene": scene,
-            "width": 1280,
-            "height": 720,
-            "fps": 30,
-            "durationSec": 7.0,
-            "params": params,
-            "_tmp_path": None,
-        }
-        scene_path = os.path.join(tmpdir, "scene.json")
-        scene_dict["_tmp_path"] = scene_path
-        with open(scene_path, "w") as f:
-            json.dump(scene_dict, f)
+    # --- 3d_contyer: synthesize audio BEFORE the render semaphore ---
+    audio_path: str | None = None
+    duration_sec = 7.0
+    if engine == "3d_contyer" and narration:
+        _set_stage(job_id, "synthesizing_audio")
+        try:
+            audio_path, duration_sec = await tts_with_duration(
+                narration, tempfile.mkdtemp(prefix="tts_"), settings.TTS_VOICE
+            )
+        except Exception:
+            audio_path = None
 
-        audio_path: str | None = None
-        duration_sec = scene_dict["durationSec"]
-        if narration:
-            audio_path, duration_sec = await tts_with_duration(narration, tmpdir)
-            scene_dict["durationSec"] = duration_sec
-            with open(scene_path, "w") as f:
-                json.dump(scene_dict, f)
+    # --- rendering_video stage (guarded by semaphore) ---
+    async with RENDER_SEMAPHORE:
+        _set_stage(job_id, "rendering_video")
 
-        if engine == "3d_contyer":
-            await _run_3d_contyer(scene_dict, out_path, audio_path)
-        elif engine == "2d_math":
-            await _run_2d_math(out_path)
-        else:
-            raise ValueError(f"Unknown engine: {engine}")
+        work_dir = tempfile.mkdtemp(prefix=f"render_{job_id}_")
+        try:
+            rendered = await adapter.render(
+                job_id=job_id,
+                params=params,
+                work_dir=work_dir,
+                narration=narration,
+                voice=settings.TTS_VOICE,
+                audio_path=audio_path,
+            )
 
-        if not os.path.exists(out_path):
-            raise RuntimeError("Render produced no output file")
+            # Atomic cache write: render to .tmp, verify, then os.replace.
+            if os.path.getsize(rendered) == 0:
+                raise RuntimeError("Render produced an empty file")
 
-        _set_job(job_id, status="done", video_url=f"/videos/{key}.mp4", cached=False,
-                 render_time_sec=time.time() - start)
-    except Exception as exc:
-        _set_job(job_id, status="failed", error=str(exc), render_time_sec=time.time() - start)
-        raise
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+            shutil.copyfile(rendered, temp_path)
+
+            # Verify the temp file is a valid MP4 before caching.
+            import subprocess
+            verify = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=codec_type", "-of",
+                 "default=noprint_wrappers=1:nokey=1", temp_path],
+                capture_output=True, text=True, timeout=15,
+            )
+            if verify.returncode != 0 or "video" not in verify.stdout:
+                raise RuntimeError("Rendered file failed ffprobe validation")
+
+            os.replace(temp_path, out_path)
+
+            _set_job(job_id, status="done", stage="done", video_url=f"/videos/{ckey}.mp4",
+                     cached=False, render_time_sec=time.time() - start,
+                     elapsed_sec=time.time() - start)
+        except Exception as exc:
+            _set_job(job_id, status="failed", stage="failed", error=str(exc),
+                     render_time_sec=time.time() - start, elapsed_sec=time.time() - start)
+            raise
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            # Clean up pre-computed TTS audio if we made it outside the adapter.
+            if audio_path and os.path.exists(audio_path):
+                try:
+                    os.remove(audio_path)
+                except OSError:
+                    pass
+                tts_dir = os.path.dirname(audio_path)
+                if tts_dir and tts_dir.startswith(tempfile.gettempdir()):
+                    shutil.rmtree(tts_dir, ignore_errors=True)
